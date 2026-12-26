@@ -2,36 +2,25 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
 import logging
-import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from app.config import TZ, AppConfig, DingTalkConfig, load_config
+from app.config import TZ, DingTalkConfig, MySQLConfig, get_data_dir
 from app.db import Database
 from app.dingtalk import DingTalkClient, DingTalkError
-from app.meter import validate_shift_times
+from app.meter import test_mysql_connection, validate_shift_times, validate_table_name
 from app.scheduler import SchedulerManager, parse_cron_trigger, preview_cron_runs
 from app.service import PushService
 
 logger = logging.getLogger(__name__)
-
-SESSION_COOKIE_NAME = "meter_notifier_session"
-SESSION_TTL_SECONDS = 7 * 24 * 3600
-
-
-class LoginRequest(BaseModel):
-    password: str
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -64,6 +53,15 @@ class DingTalkConfigUpdateRequest(BaseModel):
     agent_id: int
 
 
+class MySQLConfigUpdateRequest(BaseModel):
+    host: str
+    port: int = 3306
+    database: str
+    user: str
+    password: str = ""
+    table: str
+
+
 def _mask_secret(secret: str) -> str:
     if not secret:
         return ""
@@ -72,42 +70,14 @@ def _mask_secret(secret: str) -> str:
     return f"****{secret[-4:]}"
 
 
-def _make_session_token(password: str, *, ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
-    exp = int(time.time()) + ttl_seconds
-    payload = str(exp).encode("ascii")
-    key = hashlib.sha256(f"iot-meter-notifier:{password}".encode("utf-8")).digest()
-    sig = hmac.new(key, payload, hashlib.sha256).digest()
-    raw = f"{exp}.{base64.urlsafe_b64encode(sig).decode('ascii')}"
-    return raw
-
-
-def _verify_session_token(token: str | None, password: str) -> bool:
-    if not token:
-        return False
-    parts = token.split(".", 1)
-    if len(parts) != 2:
-        return False
-    exp_str, sig_b64 = parts
-    if not exp_str.isdigit():
-        return False
-    if int(exp_str) < int(time.time()):
-        return False
-    key = hashlib.sha256(f"iot-meter-notifier:{password}".encode("utf-8")).digest()
-    expected_sig = hmac.new(key, exp_str.encode("ascii"), hashlib.sha256).digest()
-    expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii")
-    return hmac.compare_digest(sig_b64, expected_b64)
-
-
 def create_app(
-    cfg: AppConfig | None = None,
     *,
     db: Database | None = None,
     dingtalk: DingTalkClient | None = None,
     start_scheduler: bool = True,
 ) -> FastAPI:
     """Create and wire the FastAPI application."""
-    app_cfg = cfg or load_config()
-    database = db or Database(app_cfg.data_dir / "app.db")
+    database = db or Database(get_data_dir() / "app.db")
     saved_dt = database.get_dingtalk_config()
     initial_dt_cfg = (
         DingTalkConfig(
@@ -120,7 +90,7 @@ def create_app(
         else DingTalkConfig(app_key="", app_secret="", robot_code="", agent_id=0)
     )
     dt_client = dingtalk or DingTalkClient(initial_dt_cfg)
-    push_service = PushService(database, app_cfg.mysql, dt_client)
+    push_service = PushService(database, dt_client)
     scheduler = SchedulerManager(lambda: push_service.run_push("scheduled"))
 
     owns_db = db is None
@@ -142,21 +112,10 @@ def create_app(
                 database.close()
 
     app = FastAPI(title="电表数据定时钉钉推送服务", lifespan=lifespan)
-    app.state.cfg = app_cfg
     app.state.db = database
     app.state.dingtalk = dt_client
     app.state.push_service = push_service
     app.state.scheduler = scheduler
-
-    def is_authenticated(request: Request) -> bool:
-        if not app_cfg.web.auth_enabled:
-            return True
-        token = request.cookies.get(SESSION_COOKIE_NAME)
-        return _verify_session_token(token, app_cfg.web.password)
-
-    def require_auth(request: Request) -> None:
-        if not is_authenticated(request):
-            raise HTTPException(status_code=401, detail="请先登录后台")
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
@@ -166,47 +125,17 @@ def create_app(
     def index() -> HTMLResponse:
         return HTMLResponse(content=INDEX_HTML)
 
-    @app.get("/api/auth/status")
-    def auth_status(request: Request) -> dict[str, bool]:
-        return {
-            "auth_enabled": app_cfg.web.auth_enabled,
-            "authenticated": is_authenticated(request),
-        }
-
-    @app.post("/api/auth/login")
-    def login(body: LoginRequest, response: Response) -> dict[str, Any]:
-        if not app_cfg.web.auth_enabled:
-            return {"ok": True, "auth_enabled": False}
-        if not hmac.compare_digest(body.password, app_cfg.web.password):
-            raise HTTPException(status_code=401, detail="密码错误")
-        token = _make_session_token(app_cfg.web.password)
-        response.set_cookie(
-            key=SESSION_COOKIE_NAME,
-            value=token,
-            max_age=SESSION_TTL_SECONDS,
-            httponly=True,
-            samesite="lax",
-            path="/",
-        )
-        return {"ok": True, "auth_enabled": True}
-
-    @app.post("/api/auth/logout")
-    def logout(response: Response) -> dict[str, bool]:
-        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
-        return {"ok": True}
-
-    @app.get("/api/status", dependencies=[Depends(require_auth)])
+    @app.get("/api/status")
     def get_status() -> dict[str, Any]:
         settings = database.get_settings()
         return {
             "settings": asdict(settings),
             "next_run_time": scheduler.get_next_run_time(),
-            "auth_enabled": app_cfg.web.auth_enabled,
             "now": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
             "timezone": TZ.key,
         }
 
-    @app.put("/api/settings", dependencies=[Depends(require_auth)])
+    @app.put("/api/settings")
     def update_settings(body: SettingsUpdateRequest) -> dict[str, Any]:
         try:
             cron_expr = body.cron_expr.strip()
@@ -232,7 +161,7 @@ def create_app(
             "next_run_time": scheduler.get_next_run_time(),
         }
 
-    @app.post("/api/cron/preview", dependencies=[Depends(require_auth)])
+    @app.post("/api/cron/preview")
     def preview_cron_api(body: CronPreviewRequest) -> dict[str, Any]:
         safe_count = max(1, min(20, body.count))
         try:
@@ -241,10 +170,93 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"cron_expr": body.cron_expr.strip(), "next_runs": runs}
 
-    @app.post("/api/push/test", dependencies=[Depends(require_auth)])
+    @app.post("/api/push/test")
     def trigger_test_push() -> dict[str, Any]:
         log = push_service.run_push("manual")
         return asdict(log)
+
+    def _current_mysql_view() -> dict[str, Any]:
+        saved = database.get_mysql_config()
+        if saved is None:
+            return {
+                "configured": False,
+                "host": "",
+                "port": 3306,
+                "database": "",
+                "user": "",
+                "has_password": False,
+                "password_masked": "",
+                "table": "iot_meter_reading",
+                "updated_at": None,
+            }
+        return {
+            "configured": True,
+            "host": saved.host,
+            "port": saved.port,
+            "database": saved.database,
+            "user": saved.user,
+            "has_password": bool(saved.password),
+            "password_masked": _mask_secret(saved.password),
+            "table": saved.table,
+            "updated_at": saved.updated_at,
+        }
+
+    @app.get("/api/mysql")
+    def get_mysql_config_api() -> dict[str, Any]:
+        return _current_mysql_view()
+
+    @app.put("/api/mysql")
+    def update_mysql_config_api(body: MySQLConfigUpdateRequest) -> dict[str, Any]:
+        host = body.host.strip()
+        db_name = body.database.strip()
+        user = body.user.strip()
+        existing = database.get_mysql_config()
+        current_password = existing.password if existing is not None else ""
+        password = body.password if body.password else current_password
+
+        if not host:
+            raise HTTPException(status_code=400, detail="主机地址不能为空")
+        if not (1 <= body.port <= 65535):
+            raise HTTPException(status_code=400, detail="端口必须在 1～65535 之间")
+        if not db_name:
+            raise HTTPException(status_code=400, detail="数据库名不能为空")
+        if not user:
+            raise HTTPException(status_code=400, detail="用户名不能为空")
+        if not password:
+            raise HTTPException(status_code=400, detail="密码不能为空")
+        try:
+            table = validate_table_name(body.table)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        database.save_mysql_config(
+            host=host,
+            port=body.port,
+            database=db_name,
+            user=user,
+            password=password,
+            table=table,
+        )
+        return _current_mysql_view()
+
+    @app.post("/api/mysql/test")
+    def test_mysql_config_api() -> dict[str, Any]:
+        saved = database.get_mysql_config()
+        if saved is None:
+            raise HTTPException(status_code=400, detail="请先保存 MySQL 连接配置")
+        cfg = MySQLConfig(
+            host=saved.host,
+            port=saved.port,
+            database=saved.database,
+            user=saved.user,
+            password=saved.password,
+            table=saved.table,
+        )
+        try:
+            row_count = test_mysql_connection(cfg)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"连接失败：{exc}") from exc
+        return {"ok": True, "row_count": row_count, "message": f"连接成功，表 {saved.table} 当前共 {row_count} 条记录"}
 
     def _current_dingtalk_view() -> dict[str, Any]:
         saved = database.get_dingtalk_config()
@@ -268,11 +280,11 @@ def create_app(
             "updated_at": saved.updated_at,
         }
 
-    @app.get("/api/dingtalk", dependencies=[Depends(require_auth)])
+    @app.get("/api/dingtalk")
     def get_dingtalk_config_api() -> dict[str, Any]:
         return _current_dingtalk_view()
 
-    @app.put("/api/dingtalk", dependencies=[Depends(require_auth)])
+    @app.put("/api/dingtalk")
     def update_dingtalk_config_api(body: DingTalkConfigUpdateRequest) -> dict[str, Any]:
         app_key = body.app_key.strip()
         robot_code = body.robot_code.strip()
@@ -305,7 +317,7 @@ def create_app(
         )
         return _current_dingtalk_view()
 
-    @app.post("/api/dingtalk/test", dependencies=[Depends(require_auth)])
+    @app.post("/api/dingtalk/test")
     def test_dingtalk_token_api() -> dict[str, Any]:
         try:
             dt_client.get_token(force_refresh=True)
@@ -313,17 +325,16 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "message": "Token 获取成功，凭证有效"}
 
-    @app.get("/api/recipients", dependencies=[Depends(require_auth)])
+    @app.get("/api/recipients")
     def list_recipients() -> list[dict[str, Any]]:
         return [asdict(r) for r in database.list_recipients()]
 
-    @app.post("/api/recipients", dependencies=[Depends(require_auth)])
+    @app.post("/api/recipients")
     def add_recipient(body: RecipientCreateRequest) -> dict[str, Any]:
         mobile = body.mobile.strip()
         if not mobile or not mobile.isdigit() or len(mobile) < 6:
             raise HTTPException(status_code=400, detail="请输入有效的手机号")
 
-        # Fail fast on duplicates before hitting DingTalk API.
         existing = [r for r in database.list_recipients() if r.mobile == mobile]
         if existing:
             raise HTTPException(status_code=400, detail=f"手机号 {mobile} 已存在")
@@ -339,14 +350,14 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return asdict(recipient)
 
-    @app.patch("/api/recipients/{recipient_id}", dependencies=[Depends(require_auth)])
+    @app.patch("/api/recipients/{recipient_id}")
     def toggle_recipient(recipient_id: int, body: RecipientToggleRequest) -> dict[str, Any]:
         updated = database.update_recipient_enabled(recipient_id, body.enabled)
         if not updated:
             raise HTTPException(status_code=404, detail="接收人不存在")
         return asdict(updated)
 
-    @app.post("/api/recipients/{recipient_id}/refresh", dependencies=[Depends(require_auth)])
+    @app.post("/api/recipients/{recipient_id}/refresh")
     def refresh_recipient(recipient_id: int) -> dict[str, Any]:
         existing = database.get_recipient(recipient_id)
         if not existing:
@@ -359,14 +370,14 @@ def create_app(
         assert updated is not None
         return asdict(updated)
 
-    @app.delete("/api/recipients/{recipient_id}", dependencies=[Depends(require_auth)])
+    @app.delete("/api/recipients/{recipient_id}")
     def delete_recipient(recipient_id: int) -> dict[str, bool]:
         ok = database.delete_recipient(recipient_id)
         if not ok:
             raise HTTPException(status_code=404, detail="接收人不存在")
         return {"ok": True}
 
-    @app.get("/api/logs", dependencies=[Depends(require_auth)])
+    @app.get("/api/logs")
     def list_logs(limit: int = 100) -> list[dict[str, Any]]:
         safe_limit = max(1, min(500, limit))
         return [asdict(item) for item in database.list_push_logs(limit=safe_limit)]
@@ -434,7 +445,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pill.on { background: var(--ok-bg); color: var(--ok); border-color: #bbf7d0; }
   .pill.off { background: var(--warn-bg); color: var(--warn); border-color: #fde68a; }
 
-  .tabs { display: flex; gap: 8px; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
   .tab-btn {
     border: none; background: transparent; padding: 10px 16px; cursor: pointer;
     font-size: 14px; font-weight: 500; color: var(--muted);
@@ -454,7 +465,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   @media (max-width: 640px) { .link-row { grid-template-columns: 1fr; } }
   .field label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; color: #374151; }
   .field .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
-  input[type="time"], input[type="text"], input[type="password"], select {
+  input[type="time"], input[type="text"], input[type="password"], input[type="number"], select {
     width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px;
     font-size: 14px; background: #fff; color: var(--text);
   }
@@ -485,7 +496,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
   th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
   th { font-size: 12px; color: var(--muted); font-weight: 600; background: #f9fafb; white-space: nowrap; }
-  td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #374151; }
+  td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #374151; }
   td.err-cell { max-width: 320px; word-break: break-word; color: var(--danger); font-size: 13px; }
   .empty { text-align: center; padding: 28px; color: var(--muted); font-size: 14px; }
 
@@ -495,13 +506,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .badge-ok { background: var(--ok-bg); color: var(--ok); }
   .badge-err { background: var(--danger-bg); color: var(--danger); }
   .badge-info { background: #eff6ff; color: #1d4ed8; }
-
-  .login-wrap {
-    max-width: 360px; margin: 120px auto; background: var(--card); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 28px 24px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
-  }
-  .login-wrap h1 { margin: 0 0 8px; font-size: 18px; }
-  .login-wrap p { margin: 0 0 18px; font-size: 13px; color: var(--muted); }
 
   .toast {
     position: fixed; right: 20px; bottom: 20px; z-index: 1000; max-width: 420px;
@@ -515,32 +519,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 
-<div id="login-view" class="login-wrap hidden">
-  <h1>电表推送配置后台</h1>
-  <p>请输入后台访问密码以继续</p>
-  <form id="login-form">
-    <div class="field" style="margin-bottom: 14px;">
-      <label for="login-password">访问密码</label>
-      <input id="login-password" type="password" autocomplete="current-password" required />
-    </div>
-    <button type="submit" class="btn btn-primary" style="width: 100%;">登录</button>
-  </form>
-</div>
-
-<div id="app-view" class="container hidden">
+<div class="container">
   <header class="header">
     <h1>电表数据定时钉钉推送后台</h1>
     <div class="status-pills">
       <span id="pill-enabled" class="pill">加载中...</span>
       <span id="pill-next" class="pill">下次推送：-</span>
       <span id="pill-channel" class="pill">渠道：-</span>
-      <button id="btn-logout" class="btn btn-sm hidden" type="button">退出登录</button>
     </div>
   </header>
 
   <nav class="tabs">
     <button class="tab-btn active" data-tab="settings" type="button">推送设置</button>
     <button class="tab-btn" data-tab="recipients" type="button">接收人管理</button>
+    <button class="tab-btn" data-tab="mysql" type="button">MySQL 配置</button>
     <button class="tab-btn" data-tab="dingtalk" type="button">钉钉配置</button>
     <button class="tab-btn" data-tab="logs" type="button">推送日志</button>
   </nav>
@@ -630,6 +622,44 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <section id="tab-mysql" class="card hidden">
+    <h2>MySQL 数据源配置（只读）</h2>
+    <div id="mysql-status-hint" style="font-size: 13px; color: var(--muted); margin-bottom: 16px;">加载中...</div>
+    <form id="mysql-form">
+      <div class="form-grid">
+        <div class="field">
+          <label for="my-host">主机地址</label>
+          <input id="my-host" type="text" placeholder="127.0.0.1" required />
+        </div>
+        <div class="field">
+          <label for="my-port">端口</label>
+          <input id="my-port" type="number" min="1" max="65535" value="3306" required />
+        </div>
+        <div class="field">
+          <label for="my-database">数据库名</label>
+          <input id="my-database" type="text" required />
+        </div>
+        <div class="field">
+          <label for="my-table">数据表名</label>
+          <input id="my-table" type="text" placeholder="iot_meter_reading" required />
+        </div>
+        <div class="field">
+          <label for="my-user">用户名（建议只读账号）</label>
+          <input id="my-user" type="text" required />
+        </div>
+        <div class="field">
+          <label for="my-password">密码</label>
+          <input id="my-password" type="password" autocomplete="new-password" placeholder="留空表示不修改当前密码" />
+          <div id="my-password-hint" class="hint"></div>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="btn-save-mysql" class="btn btn-primary" type="submit">保存配置</button>
+        <button id="btn-test-mysql" class="btn" type="button">测试连接</button>
+      </div>
+    </form>
+  </section>
+
   <section id="tab-dingtalk" class="card hidden">
     <h2>钉钉应用配置</h2>
     <div id="dt-source-hint" style="font-size: 13px; color: var(--muted); margin-bottom: 16px;">加载中...</div>
@@ -710,10 +740,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
       headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
     });
-    if (res.status === 401 && url !== "/api/auth/login") {
-      showLogin();
-      throw new Error("登录已失效，请重新登录");
-    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.detail || `请求失败 (${res.status})`);
@@ -723,18 +749,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   function channelLabel(ch) {
     return ch === "notice" ? "工作通知" : "机器人单聊";
-  }
-
-  function showLogin() {
-    $("app-view").classList.add("hidden");
-    $("login-view").classList.remove("hidden");
-    $("login-password").focus();
-  }
-
-  function showApp(authEnabled) {
-    $("login-view").classList.add("hidden");
-    $("app-view").classList.remove("hidden");
-    $("btn-logout").classList.toggle("hidden", !authEnabled);
   }
 
   function renderStatus(data) {
@@ -756,8 +770,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
 
   async function loadStatus() {
-    const data = await api("/api/status");
-    renderStatus(data);
+    renderStatus(await api("/api/status"));
   }
 
   async function loadRecipients() {
@@ -781,6 +794,36 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </td>
       </tr>
     `).join("");
+  }
+
+  async function loadMySQLConfig() {
+    const data = await api("/api/mysql");
+    $("my-host").value = data.host || "";
+    $("my-port").value = data.port || 3306;
+    $("my-database").value = data.database || "";
+    $("my-table").value = data.table || "iot_meter_reading";
+    $("my-user").value = data.user || "";
+    $("my-password").value = "";
+    $("mysql-status-hint").textContent = data.configured
+      ? `当前状态：已配置（更新于 ${data.updated_at || "-"}）`
+      : "当前状态：尚未配置，请填写以下信息并保存。";
+    $("my-password-hint").textContent = data.has_password
+      ? `已配置密码（${data.password_masked}），留空表示不修改。`
+      : "尚未配置密码，请填写数据库密码。";
+  }
+
+  async function loadDingTalkConfig() {
+    const data = await api("/api/dingtalk");
+    $("dt-app-key").value = data.app_key || "";
+    $("dt-app-secret").value = "";
+    $("dt-robot-code").value = data.robot_code || "";
+    $("dt-agent-id").value = data.agent_id ? String(data.agent_id) : "";
+    $("dt-source-hint").textContent = data.configured
+      ? `当前状态：已配置（更新于 ${data.updated_at || "-"}）`
+      : "当前状态：尚未配置，请填写以下信息并保存。";
+    $("dt-secret-hint").textContent = data.has_app_secret
+      ? `已配置密钥（${data.app_secret_masked}），留空表示不修改。`
+      : "尚未配置密钥，请填写 App Secret。";
   }
 
   async function loadLogs() {
@@ -809,29 +852,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }).join("");
   }
 
-  async function loadDingTalkConfig() {
-    const data = await api("/api/dingtalk");
-    $("dt-app-key").value = data.app_key || "";
-    $("dt-app-secret").value = "";
-    $("dt-robot-code").value = data.robot_code || "";
-    $("dt-agent-id").value = data.agent_id ? String(data.agent_id) : "";
-    $("dt-source-hint").textContent = data.configured
-      ? `当前状态：已配置（更新于 ${data.updated_at || "-"}）`
-      : "当前状态：尚未配置，请填写以下信息并保存。";
-    $("dt-secret-hint").textContent = data.has_app_secret
-      ? `已配置密钥（${data.app_secret_masked}），留空表示不修改。`
-      : "尚未配置密钥，请填写 App Secret。";
-  }
-
   async function boot() {
     try {
-      const auth = await api("/api/auth/status");
-      if (auth.auth_enabled && !auth.authenticated) {
-        showLogin();
-        return;
-      }
-      showApp(auth.auth_enabled);
-      await Promise.all([loadStatus(), loadRecipients(), loadDingTalkConfig(), loadLogs()]);
+      await Promise.all([loadStatus(), loadRecipients(), loadMySQLConfig(), loadDingTalkConfig(), loadLogs()]);
     } catch (e) {
       showToast(e.message, "err");
     }
@@ -842,30 +865,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
       document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       const target = btn.dataset.tab;
-      ["settings", "recipients", "dingtalk", "logs"].forEach((t) => {
+      ["settings", "recipients", "mysql", "dingtalk", "logs"].forEach((t) => {
         $(`tab-${t}`).classList.toggle("hidden", t !== target);
       });
       if (target === "logs") loadLogs().catch((e) => showToast(e.message, "err"));
       if (target === "recipients") loadRecipients().catch((e) => showToast(e.message, "err"));
+      if (target === "mysql") loadMySQLConfig().catch((e) => showToast(e.message, "err"));
       if (target === "dingtalk") loadDingTalkConfig().catch((e) => showToast(e.message, "err"));
     });
-  });
-
-  $("login-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      const pw = $("login-password").value;
-      await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: pw }) });
-      $("login-password").value = "";
-      await boot();
-    } catch (err) {
-      showToast(err.message, "err");
-    }
-  });
-
-  $("btn-logout").addEventListener("click", async () => {
-    await api("/api/auth/logout", { method: "POST" });
-    showLogin();
   });
 
   $("settings-form").addEventListener("submit", async (e) => {
@@ -1010,6 +1017,51 @@ INDEX_HTML = r"""<!DOCTYPE html>
       } catch (err) {
         showToast(err.message, "err");
       }
+    }
+  });
+
+  $("mysql-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const port = Number($("my-port").value);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      showToast("端口必须在 1～65535 之间", "err");
+      return;
+    }
+    const btn = $("btn-save-mysql");
+    btn.disabled = true;
+    try {
+      await api("/api/mysql", {
+        method: "PUT",
+        body: JSON.stringify({
+          host: $("my-host").value.trim(),
+          port,
+          database: $("my-database").value.trim(),
+          table: $("my-table").value.trim(),
+          user: $("my-user").value.trim(),
+          password: $("my-password").value,
+        }),
+      });
+      showToast("MySQL 配置已保存", "ok");
+      await loadMySQLConfig();
+    } catch (err) {
+      showToast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("btn-test-mysql").addEventListener("click", async () => {
+    const btn = $("btn-test-mysql");
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+    try {
+      const res = await api("/api/mysql/test", { method: "POST" });
+      showToast(res.message || "连接成功", "ok");
+    } catch (err) {
+      showToast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "测试连接";
     }
   });
 

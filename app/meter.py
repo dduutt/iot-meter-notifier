@@ -179,13 +179,41 @@ def build_report(
     )
 
 
+def validate_table_name(table: str) -> str:
+    cleaned = table.strip()
+    if not cleaned or not _TABLE_RE.match(cleaned):
+        raise ValueError(f"非法表名：{table}")
+    return cleaned
+
+
+def test_mysql_connection(mysql_cfg: MySQLConfig) -> int:
+    """Verify MySQL connectivity and table access using a read-only COUNT query."""
+    table = validate_table_name(mysql_cfg.table)
+    conn = pymysql.connect(
+        host=mysql_cfg.host,
+        port=mysql_cfg.port,
+        user=mysql_cfg.user,
+        password=mysql_cfg.password,
+        database=mysql_cfg.database,
+        connect_timeout=10,
+        read_timeout=10,
+        charset="utf8mb4",
+        cursorclass=pymysql.cursors.DictCursor,
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) AS cnt FROM `{table}`")
+            return int(cur.fetchone()["cnt"])
+    finally:
+        conn.close()
+
+
 def fetch_readings(
     mysql_cfg: MySQLConfig,
     period: ShiftPeriod,
 ) -> tuple[list[tuple[str, str]], dict[tuple[str, datetime], int]]:
     """Read all meters and exact boundary readings from MySQL."""
-    if not _TABLE_RE.match(mysql_cfg.table):
-        raise ValueError(f"非法表名: {mysql_cfg.table}")
+    table = validate_table_name(mysql_cfg.table)
 
     conn = pymysql.connect(
         host=mysql_cfg.host,

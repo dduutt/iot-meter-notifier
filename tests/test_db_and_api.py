@@ -3,19 +3,9 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 
-from app.config import AppConfig, MySQLConfig, WebConfig
 from app.db import Database
 from app.dingtalk import DingTalkError, SendResult
 from app.main import create_app
-
-
-def _make_cfg(tmp_path: Path, password: str = "") -> AppConfig:
-    return AppConfig(
-        mysql=MySQLConfig(host="127.0.0.1", port=3306, database="d", user="u", password="p", table="t"),
-        web=WebConfig(password=password),
-        config_path=tmp_path / "config.toml",
-        data_dir=tmp_path / "data",
-    )
 
 
 def test_db_log_retention_cleanup(tmp_path: Path):
@@ -34,9 +24,8 @@ def test_db_log_retention_cleanup(tmp_path: Path):
     db.close()
 
 
-def test_api_recipients_settings_and_push_no_auth(tmp_path: Path, monkeypatch):
-    cfg = _make_cfg(tmp_path, password="")
-    db = Database(cfg.data_dir / "app.db")
+def test_api_recipients_settings_and_push(tmp_path: Path, monkeypatch):
+    db = Database(tmp_path / "data" / "app.db")
     dt = MagicMock()
     dt.lookup_user_by_mobile.return_value = ("u-1", "李四")
     dt.send_markdown.return_value = SendResult(success_count=1, fail_count=0)
@@ -49,10 +38,9 @@ def test_api_recipients_settings_and_push_no_auth(tmp_path: Path, monkeypatch):
         ),
     )
 
-    app = create_app(cfg, db=db, dingtalk=dt, start_scheduler=False)
+    app = create_app(db=db, dingtalk=dt, start_scheduler=False)
     with TestClient(app) as client:
         assert client.get("/healthz").status_code == 200
-        assert client.get("/api/auth/status").json() == {"auth_enabled": False, "authenticated": True}
 
         r_add = client.post("/api/recipients", json={"mobile": "13800138000"})
         assert r_add.status_code == 200
@@ -69,13 +57,33 @@ def test_api_recipients_settings_and_push_no_auth(tmp_path: Path, monkeypatch):
         assert r_fail.status_code == 400
         assert "qyapi_get_member" in r_fail.json()["detail"]
 
+        # Push fails cleanly when MySQL not yet configured
+        r_no_mysql = client.post("/api/push/test")
+        assert r_no_mysql.status_code == 200
+        assert "MySQL" in r_no_mysql.json()["error_message"]
+
+        # Configure MySQL via API
+        r_my = client.put(
+            "/api/mysql",
+            json={
+                "host": "127.0.0.1",
+                "port": 3306,
+                "database": "demo",
+                "user": "reader",
+                "password": "db-password-4321",
+                "table": "iot_meter_reading",
+            },
+        )
+        assert r_my.status_code == 200
+        assert r_my.json()["configured"] is True
+
         # Preview valid and invalid cron expressions
         r_prev = client.post("/api/cron/preview", json={"cron_expr": "0 9 * * 1-5", "count": 5})
         assert r_prev.status_code == 200
         assert len(r_prev.json()["next_runs"]) == 5
         assert client.post("/api/cron/preview", json={"cron_expr": "bad"}).status_code == 400
 
-        # Reject invalid cron expression
+        # Reject invalid cron expression and invalid detail_url scheme
         assert (
             client.put(
                 "/api/settings",
@@ -90,8 +98,6 @@ def test_api_recipients_settings_and_push_no_auth(tmp_path: Path, monkeypatch):
             ).status_code
             == 400
         )
-
-        # Reject invalid detail_url scheme
         assert (
             client.put(
                 "/api/settings",
@@ -135,17 +141,60 @@ def test_api_recipients_settings_and_push_no_auth(tmp_path: Path, monkeypatch):
         assert "[打开电表看板](https://other.local/report?date=" in sent_body
 
         logs = client.get("/api/logs").json()
-        assert len(logs) == 1
+        assert len(logs) == 2
         assert logs[0]["trigger_type"] == "manual"
     db.close()
 
 
+def test_api_mysql_config_mask_validation_and_test(tmp_path: Path, monkeypatch):
+    db = Database(tmp_path / "data" / "app.db")
+    dt = MagicMock()
+    monkeypatch.setattr("app.main.test_mysql_connection", lambda _cfg: 42)
+    app = create_app(db=db, dingtalk=dt, start_scheduler=False)
+
+    with TestClient(app) as client:
+        # Initially unconfigured
+        empty = client.get("/api/mysql").json()
+        assert empty["configured"] is False
+        assert empty["has_password"] is False
+        assert "password" not in empty
+        assert client.post("/api/mysql/test").status_code == 400
+
+        # First save requires password; invalid port/table rejected
+        base = {"host": "127.0.0.1", "port": 3306, "database": "d", "user": "u", "password": "pw", "table": "t"}
+        assert client.put("/api/mysql", json={**base, "password": ""}).status_code == 400
+        assert client.put("/api/mysql", json={**base, "port": 70000}).status_code == 400
+        assert client.put("/api/mysql", json={**base, "table": "bad;drop"}).status_code == 400
+
+        # Save initial credentials
+        r_init = client.put("/api/mysql", json={**base, "password": "secret-mysql-1234"})
+        assert r_init.status_code == 200
+        view = r_init.json()
+        assert view["configured"] is True
+        assert view["password_masked"] == "****1234"
+        assert "password" not in view
+
+        # Update leaving password blank keeps existing password
+        r_upd = client.put("/api/mysql", json={**base, "host": "10.0.0.2", "password": ""})
+        assert r_upd.status_code == 200
+        assert r_upd.json()["host"] == "10.0.0.2"
+        assert r_upd.json()["password_masked"] == "****1234"
+        saved = db.get_mysql_config()
+        assert saved is not None
+        assert saved.password == "secret-mysql-1234"
+
+        # Test connection endpoint
+        r_test = client.post("/api/mysql/test")
+        assert r_test.status_code == 200
+        assert r_test.json()["row_count"] == 42
+    db.close()
+
+
 def test_api_dingtalk_config_mask_update_and_test(tmp_path: Path):
-    cfg = _make_cfg(tmp_path, password="")
-    db = Database(cfg.data_dir / "app.db")
+    db = Database(tmp_path / "data" / "app.db")
     dt = MagicMock()
     dt.get_token.return_value = "tok-ok"
-    app = create_app(cfg, db=db, dingtalk=dt, start_scheduler=False)
+    app = create_app(db=db, dingtalk=dt, start_scheduler=False)
 
     with TestClient(app) as client:
         # Initially unconfigured
@@ -214,24 +263,4 @@ def test_api_dingtalk_config_mask_update_and_test(tmp_path: Path):
         assert r_test.status_code == 200
         assert r_test.json()["ok"] is True
         dt.get_token.assert_called_with(force_refresh=True)
-    db.close()
-
-
-def test_api_password_auth_protection(tmp_path: Path):
-    cfg = _make_cfg(tmp_path, password="secret-password")
-    db = Database(cfg.data_dir / "app.db")
-    dt = MagicMock()
-    app = create_app(cfg, db=db, dingtalk=dt, start_scheduler=False)
-
-    with TestClient(app) as client:
-        assert client.get("/api/status").status_code == 401
-        assert client.get("/api/dingtalk").status_code == 401
-        assert client.post("/api/dingtalk/test").status_code == 401
-        assert client.post("/api/cron/preview", json={"cron_expr": "0 9 * * *"}).status_code == 401
-        assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
-        assert client.post("/api/auth/login", json={"password": "secret-password"}).status_code == 200
-        assert client.get("/api/status").status_code == 200
-        assert client.get("/api/dingtalk").status_code == 200
-        assert client.post("/api/auth/logout").status_code == 200
-        assert client.get("/api/status").status_code == 401
     db.close()

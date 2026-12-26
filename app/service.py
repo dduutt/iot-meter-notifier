@@ -17,9 +17,8 @@ logger = logging.getLogger(__name__)
 class PushService:
     """Runs a complete meter-report push cycle and records the summary log."""
 
-    def __init__(self, db: Database, mysql_cfg: MySQLConfig, dingtalk: DingTalkClient) -> None:
+    def __init__(self, db: Database, dingtalk: DingTalkClient) -> None:
         self.db = db
-        self.mysql_cfg = mysql_cfg
         self.dingtalk = dingtalk
         self._lock = threading.Lock()
 
@@ -37,9 +36,29 @@ class PushService:
                     error_message="未配置或未启用任何接收人",
                 )
 
+            mysql_saved = self.db.get_mysql_config()
+            if mysql_saved is None:
+                logger.warning("Push skipped (%s): MySQL config missing.", trigger_type)
+                return self.db.add_push_log(
+                    trigger_type=trigger_type,
+                    channel=settings.channel,
+                    success_count=0,
+                    fail_count=len(recipients),
+                    error_message="请先在后台配置 MySQL 连接",
+                )
+
+            mysql_cfg = MySQLConfig(
+                host=mysql_saved.host,
+                port=mysql_saved.port,
+                database=mysql_saved.database,
+                user=mysql_saved.user,
+                password=mysql_saved.password,
+                table=mysql_saved.table,
+            )
+
             try:
                 period = calc_shift_window(now, settings.day_start, settings.night_start)
-                meters, readings = fetch_readings(self.mysql_cfg, period)
+                meters, readings = fetch_readings(mysql_cfg, period)
                 report = build_report(period, meters, readings)
                 title, body = render_markdown(
                     report,

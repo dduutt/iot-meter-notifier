@@ -58,6 +58,17 @@ class DingTalkSettings:
     updated_at: str
 
 
+@dataclass(frozen=True)
+class MySQLSettings:
+    host: str
+    port: int
+    database: str
+    user: str
+    password: str
+    table: str
+    updated_at: str
+
+
 def now_str() -> str:
     return datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -121,6 +132,17 @@ class Database:
                     app_secret TEXT NOT NULL,
                     robot_code TEXT NOT NULL,
                     agent_id INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mysql_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    database TEXT NOT NULL,
+                    user TEXT NOT NULL,
+                    password TEXT NOT NULL,
+                    table_name TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
                 """
@@ -329,6 +351,59 @@ class Database:
             app_secret=app_secret,
             robot_code=robot_code,
             agent_id=agent_id,
+            updated_at=updated_at,
+        )
+
+    def get_mysql_config(self) -> MySQLSettings | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM mysql_config WHERE id = 1").fetchone()
+        if not row:
+            return None
+        return MySQLSettings(
+            host=str(row["host"]),
+            port=int(row["port"]),
+            database=str(row["database"]),
+            user=str(row["user"]),
+            password=str(row["password"]),
+            table=str(row["table_name"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def save_mysql_config(
+        self,
+        *,
+        host: str,
+        port: int,
+        database: str,
+        user: str,
+        password: str,
+        table: str,
+    ) -> MySQLSettings:
+        updated_at = now_str()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO mysql_config (id, host, port, database, user, password, table_name, updated_at)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    host = excluded.host,
+                    port = excluded.port,
+                    database = excluded.database,
+                    user = excluded.user,
+                    password = excluded.password,
+                    table_name = excluded.table_name,
+                    updated_at = excluded.updated_at
+                """,
+                (host, port, database, user, password, table, updated_at),
+            )
+            self._conn.commit()
+        return MySQLSettings(
+            host=host,
+            port=port,
+            database=database,
+            user=user,
+            password=password,
+            table=table,
             updated_at=updated_at,
         )
 

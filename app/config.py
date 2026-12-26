@@ -1,9 +1,8 @@
-"""Configuration loading for iot-meter-notifier."""
+"""Shared configuration types and runtime data directory helper."""
 
 from __future__ import annotations
 
 import os
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -29,42 +28,6 @@ class MySQLConfig:
     table: str
 
 
-@dataclass(frozen=True)
-class WebConfig:
-    password: str = ""
-
-    @property
-    def auth_enabled(self) -> bool:
-        return bool(self.password)
-
-
-@dataclass(frozen=True)
-class AppConfig:
-    mysql: MySQLConfig
-    web: WebConfig
-    config_path: Path
-    data_dir: Path
-
-
-def load_config(path: Path | None = None) -> AppConfig:
-    """Load application configuration from config.toml."""
-    config_path = path or Path(os.environ.get("APP_CONFIG_PATH", "config.toml"))
-    data_dir = Path(os.environ.get("APP_DATA_DIR", "data"))
-
-    raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    my = raw["mysql"]
-    web = raw.get("web") or {}
-
-    return AppConfig(
-        mysql=MySQLConfig(
-            host=str(my["host"]).strip(),
-            port=int(my["port"]),
-            database=str(my["database"]).strip(),
-            user=str(my["user"]).strip(),
-            password=str(my["password"]),
-            table=str(my["table"]).strip(),
-        ),
-        web=WebConfig(password=str(web.get("password", "")).strip()),
-        config_path=config_path,
-        data_dir=data_dir,
-    )
+def get_data_dir() -> Path:
+    """Return persistent SQLite data directory (overridable via APP_DATA_DIR)."""
+    return Path(os.environ.get("APP_DATA_DIR", "data"))
