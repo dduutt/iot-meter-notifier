@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 
-from app.config import AppConfig, DingTalkConfig, MySQLConfig, WebConfig
+from app.config import AppConfig, MySQLConfig, WebConfig
 from app.db import Database
 from app.dingtalk import DingTalkError, SendResult
 from app.main import create_app
@@ -11,7 +11,6 @@ from app.main import create_app
 
 def _make_cfg(tmp_path: Path, password: str = "") -> AppConfig:
     return AppConfig(
-        dingtalk=DingTalkConfig(app_key="k", app_secret="s", robot_code="r", agent_id=1),
         mysql=MySQLConfig(host="127.0.0.1", port=3306, database="d", user="u", password="p", table="t"),
         web=WebConfig(password=password),
         config_path=tmp_path / "config.toml",
@@ -143,21 +142,40 @@ def test_api_recipients_settings_and_push_no_auth(tmp_path: Path, monkeypatch):
 
 def test_api_dingtalk_config_mask_update_and_test(tmp_path: Path):
     cfg = _make_cfg(tmp_path, password="")
-    cfg = AppConfig(
-        dingtalk=DingTalkConfig(app_key="init-key", app_secret="super-secret-9876", robot_code="r1", agent_id=111),
-        mysql=cfg.mysql,
-        web=cfg.web,
-        config_path=cfg.config_path,
-        data_dir=cfg.data_dir,
-    )
     db = Database(cfg.data_dir / "app.db")
     dt = MagicMock()
     dt.get_token.return_value = "tok-ok"
     app = create_app(cfg, db=db, dingtalk=dt, start_scheduler=False)
 
     with TestClient(app) as client:
-        view = client.get("/api/dingtalk").json()
-        assert view["source"] == "config"
+        # Initially unconfigured
+        empty = client.get("/api/dingtalk").json()
+        assert empty["configured"] is False
+        assert empty["has_app_secret"] is False
+        assert "app_secret" not in empty
+
+        # First save requires app_secret
+        assert (
+            client.put(
+                "/api/dingtalk",
+                json={"app_key": "k", "app_secret": "", "robot_code": "r", "agent_id": 111},
+            ).status_code
+            == 400
+        )
+
+        # Save initial credentials
+        r_init = client.put(
+            "/api/dingtalk",
+            json={
+                "app_key": "init-key",
+                "app_secret": "super-secret-9876",
+                "robot_code": "r1",
+                "agent_id": 111,
+            },
+        )
+        assert r_init.status_code == 200
+        view = r_init.json()
+        assert view["configured"] is True
         assert view["app_key"] == "init-key"
         assert view["app_secret_masked"] == "****9876"
         assert "app_secret" not in view
@@ -174,13 +192,13 @@ def test_api_dingtalk_config_mask_update_and_test(tmp_path: Path):
         )
         assert r_upd.status_code == 200
         data = r_upd.json()
-        assert data["source"] == "db"
+        assert data["configured"] is True
         assert data["app_key"] == "new-key"
         assert data["app_secret_masked"] == "****9876"
         saved = db.get_dingtalk_config()
         assert saved is not None
         assert saved.app_secret == "super-secret-9876"
-        dt.update_config.assert_called_once()
+        assert dt.update_config.call_count == 2
 
         # Invalid agent_id rejected
         assert (

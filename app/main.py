@@ -117,7 +117,7 @@ def create_app(
             agent_id=saved_dt.agent_id,
         )
         if saved_dt
-        else app_cfg.dingtalk
+        else DingTalkConfig(app_key="", app_secret="", robot_code="", agent_id=0)
     )
     dt_client = dingtalk or DingTalkClient(initial_dt_cfg)
     push_service = PushService(database, app_cfg.mysql, dt_client)
@@ -248,25 +248,24 @@ def create_app(
 
     def _current_dingtalk_view() -> dict[str, Any]:
         saved = database.get_dingtalk_config()
-        if saved is not None:
+        if saved is None:
             return {
-                "app_key": saved.app_key,
-                "has_app_secret": bool(saved.app_secret),
-                "app_secret_masked": _mask_secret(saved.app_secret),
-                "robot_code": saved.robot_code,
-                "agent_id": saved.agent_id,
-                "source": "db",
-                "updated_at": saved.updated_at,
+                "configured": False,
+                "app_key": "",
+                "has_app_secret": False,
+                "app_secret_masked": "",
+                "robot_code": "",
+                "agent_id": 0,
+                "updated_at": None,
             }
-        base = app_cfg.dingtalk
         return {
-            "app_key": base.app_key,
-            "has_app_secret": bool(base.app_secret),
-            "app_secret_masked": _mask_secret(base.app_secret),
-            "robot_code": base.robot_code,
-            "agent_id": base.agent_id,
-            "source": "config",
-            "updated_at": None,
+            "configured": True,
+            "app_key": saved.app_key,
+            "has_app_secret": bool(saved.app_secret),
+            "app_secret_masked": _mask_secret(saved.app_secret),
+            "robot_code": saved.robot_code,
+            "agent_id": saved.agent_id,
+            "updated_at": saved.updated_at,
         }
 
     @app.get("/api/dingtalk", dependencies=[Depends(require_auth)])
@@ -278,7 +277,7 @@ def create_app(
         app_key = body.app_key.strip()
         robot_code = body.robot_code.strip()
         existing = database.get_dingtalk_config()
-        current_secret = existing.app_secret if existing is not None else app_cfg.dingtalk.app_secret
+        current_secret = existing.app_secret if existing is not None else ""
         app_secret = body.app_secret.strip() or current_secret
 
         if not app_key:
@@ -816,9 +815,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     $("dt-app-secret").value = "";
     $("dt-robot-code").value = data.robot_code || "";
     $("dt-agent-id").value = data.agent_id ? String(data.agent_id) : "";
-    $("dt-source-hint").textContent = data.source === "db"
-      ? `当前来源：Web 后台已覆盖（更新于 ${data.updated_at || "-"}）`
-      : "当前来源：config.toml 默认值";
+    $("dt-source-hint").textContent = data.configured
+      ? `当前状态：已配置（更新于 ${data.updated_at || "-"}）`
+      : "当前状态：尚未配置，请填写以下信息并保存。";
     $("dt-secret-hint").textContent = data.has_app_secret
       ? `已配置密钥（${data.app_secret_masked}），留空表示不修改。`
       : "尚未配置密钥，请填写 App Secret。";

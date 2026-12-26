@@ -17,7 +17,7 @@
   - 添加接收人时只需填写手机号，后端自动查询 `userid` 与成员姓名（需应用开通 `qyapi_get_member` 权限），任一步骤失败直接报错且不入库。
   - 全局统一切换「机器人单聊」（每批最多 20 人）或「工作通知」（每批最多 100 人）。
 - **钉钉应用配置（Web 热更新）**：
-  - 支持在 Web 后台「钉钉配置」覆盖 `app_key`、`app_secret`、`robot_code`、`agent_id`（`config.toml` 作为初始默认值）。
+  - 钉钉凭证（`app_key`、`app_secret`、`robot_code`、`agent_id`）全部在 Web 后台 **「钉钉配置」** 中维护并存入 SQLite `data/app.db`（`config.toml` 不再需要钉钉配置）。
   - API 仅返回脱敏密钥（`****xxxx`）；`app_secret` 留空保存沿用原密钥；保存后自动清空旧 `accessToken` 缓存，并提供「验证 Token」按钮。
 - **可选密码鉴权与日志**：
   - `config.toml` 中 `[web].password` 留空免登录；配置后通过 `HttpOnly` Cookie 会话保护页面与全部管理接口。

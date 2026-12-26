@@ -40,7 +40,6 @@ class WebConfig:
 
 @dataclass(frozen=True)
 class AppConfig:
-    dingtalk: DingTalkConfig
     mysql: MySQLConfig
     web: WebConfig
     config_path: Path
@@ -53,18 +52,10 @@ def load_config(path: Path | None = None) -> AppConfig:
     data_dir = Path(os.environ.get("APP_DATA_DIR", "data"))
 
     raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    dt = raw.get("dingtalk") or {}
     my = raw["mysql"]
     web = raw.get("web") or {}
 
-    raw_agent_id = dt.get("agent_id", 0)
     return AppConfig(
-        dingtalk=DingTalkConfig(
-            app_key=str(dt.get("app_key", "")).strip(),
-            app_secret=str(dt.get("app_secret", "")).strip(),
-            robot_code=str(dt.get("robot_code", "")).strip(),
-            agent_id=int(raw_agent_id) if str(raw_agent_id).strip() else 0,
-        ),
         mysql=MySQLConfig(
             host=str(my["host"]).strip(),
             port=int(my["port"]),
