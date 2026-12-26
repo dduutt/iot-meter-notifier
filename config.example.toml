@@ -1,0 +1,18 @@
+[dingtalk]
+# 初始默认值；也可在 Web 后台「钉钉配置」中覆盖并验证 Token
+app_key = "your_app_key"
+app_secret = "your_app_secret"
+robot_code = "your_robot_code"
+agent_id = 123456789
+
+[mysql]
+host = "127.0.0.1"
+port = 3306
+database = "your_database"
+user = "your_readonly_user"
+password = "your_password"
+table = "iot_meter_reading"
+
+[web]
+# 留空免登录；填写后访问管理后台与 API 需输入密码（HttpOnly Cookie 会话）
+password = ""

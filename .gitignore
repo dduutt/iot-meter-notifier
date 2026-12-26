@@ -1,0 +1,17 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local sensitive config & runtime data
+config.toml
+CONTEXT.md
+.env
+data/
+*.db
+*.sqlite*
+
+# OS files
+.DS_Store
+Thumbs.db

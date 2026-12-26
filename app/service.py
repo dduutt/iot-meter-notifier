@@ -1,0 +1,87 @@
+"""Push execution orchestrator combining MySQL query, rendering, DingTalk send, and log persistence."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime
+
+from app.config import MySQLConfig
+from app.db import Database, PushLog
+from app.dingtalk import DingTalkClient, DingTalkError
+from app.meter import build_report, calc_shift_window, fetch_readings, render_markdown
+
+logger = logging.getLogger(__name__)
+
+
+class PushService:
+    """Runs a complete meter-report push cycle and records the summary log."""
+
+    def __init__(self, db: Database, mysql_cfg: MySQLConfig, dingtalk: DingTalkClient) -> None:
+        self.db = db
+        self.mysql_cfg = mysql_cfg
+        self.dingtalk = dingtalk
+        self._lock = threading.Lock()
+
+    def run_push(self, trigger_type: str, *, now: datetime | None = None) -> PushLog:
+        with self._lock:
+            settings = self.db.get_settings()
+            recipients = self.db.list_recipients(only_enabled=True)
+            if not recipients:
+                logger.warning("Push skipped (%s): no enabled recipients.", trigger_type)
+                return self.db.add_push_log(
+                    trigger_type=trigger_type,
+                    channel=settings.channel,
+                    success_count=0,
+                    fail_count=0,
+                    error_message="未配置或未启用任何接收人",
+                )
+
+            try:
+                period = calc_shift_window(now, settings.day_start, settings.night_start)
+                meters, readings = fetch_readings(self.mysql_cfg, period)
+                report = build_report(period, meters, readings)
+                title, body = render_markdown(
+                    report,
+                    detail_url=settings.detail_url,
+                    detail_link_text=settings.detail_link_text,
+                )
+            except Exception as exc:
+                logger.exception("Push failed during MySQL query/build (%s)", trigger_type)
+                return self.db.add_push_log(
+                    trigger_type=trigger_type,
+                    channel=settings.channel,
+                    success_count=0,
+                    fail_count=len(recipients),
+                    error_message=f"查询电表数据失败: {exc}",
+                )
+
+            user_ids = [r.userid for r in recipients]
+            try:
+                result = self.dingtalk.send_markdown(settings.channel, user_ids, title, body)
+            except DingTalkError as exc:
+                logger.error("Push failed during DingTalk send (%s): %s", trigger_type, exc)
+                return self.db.add_push_log(
+                    trigger_type=trigger_type,
+                    channel=settings.channel,
+                    success_count=0,
+                    fail_count=len(user_ids),
+                    error_message=str(exc),
+                )
+            except Exception as exc:
+                logger.exception("Unexpected error during DingTalk send (%s)", trigger_type)
+                return self.db.add_push_log(
+                    trigger_type=trigger_type,
+                    channel=settings.channel,
+                    success_count=0,
+                    fail_count=len(user_ids),
+                    error_message=f"钉钉推送异常: {exc}",
+                )
+
+            return self.db.add_push_log(
+                trigger_type=trigger_type,
+                channel=settings.channel,
+                success_count=result.success_count,
+                fail_count=result.fail_count,
+                error_message=result.error_message,
+            )
