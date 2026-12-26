@@ -31,13 +31,6 @@ class UsageValue:
     value: int | None
     status: UsageStatus
 
-    def format(self) -> str:
-        if self.status == "missing":
-            return "缺失"
-        if self.status == "negative":
-            return f"异常({self.value})"
-        return str(self.value)
-
 
 @dataclass(frozen=True)
 class MeterUsage:
@@ -45,14 +38,6 @@ class MeterUsage:
     meter_name: str
     day: UsageValue
     night: UsageValue
-    total: UsageValue
-    v1: int | None = None
-    v2: int | None = None
-    v3: int | None = None
-
-    @property
-    def is_normal(self) -> bool:
-        return self.day.status == "ok" and self.night.status == "ok"
 
 
 @dataclass(frozen=True)
@@ -64,8 +49,6 @@ class MeterReport:
     night_total: int | None
     night_ok_count: int
     grand_total: int | None
-    full_ok_count: int
-    has_issues: bool
 
 
 def parse_hhmm(value: str, label: str = "时间") -> time:
@@ -113,15 +96,12 @@ def build_report(
     meters: list[tuple[str, str]],
     readings: dict[tuple[str, datetime], int],
 ) -> MeterReport:
-    """Compute day/night/24h usage per meter using strict exact timestamp matches."""
+    """Compute day/night usage per meter using strict exact timestamp matches."""
     usages: list[MeterUsage] = []
     day_sum = 0
     day_ok = 0
     night_sum = 0
     night_ok = 0
-    grand_sum = 0
-    full_ok = 0
-    has_issues = len(meters) == 0
 
     for meter_no, meter_name in meters:
         v1 = readings.get((meter_no, period.t1))
@@ -131,26 +111,13 @@ def build_report(
         day = _calc_diff(v1, v2)
         night = _calc_diff(v2, v3)
 
-        valid_shifts = [s.value for s in (day, night) if s.status == "ok" and s.value is not None]
-        if valid_shifts:
-            total = UsageValue(value=sum(valid_shifts), status="ok")
-        else:
-            total = UsageValue(value=None, status="missing")
-
         if day.status == "ok":
             day_sum += day.value  # type: ignore[operator]
             day_ok += 1
-        else:
-            has_issues = True
 
         if night.status == "ok":
             night_sum += night.value  # type: ignore[operator]
             night_ok += 1
-        else:
-            has_issues = True
-
-        if day.status == "ok" and night.status == "ok":
-            full_ok += 1
 
         usages.append(
             MeterUsage(
@@ -158,10 +125,6 @@ def build_report(
                 meter_name=meter_name or meter_no,
                 day=day,
                 night=night,
-                total=total,
-                v1=v1,
-                v2=v2,
-                v3=v3,
             )
         )
 
@@ -174,8 +137,6 @@ def build_report(
         night_total=night_sum if night_ok > 0 else None,
         night_ok_count=night_ok,
         grand_total=grand_sum if (day_ok + night_ok) > 0 else None,
-        full_ok_count=full_ok,
-        has_issues=has_issues,
     )
 
 
@@ -186,10 +147,8 @@ def validate_table_name(table: str) -> str:
     return cleaned
 
 
-def test_mysql_connection(mysql_cfg: MySQLConfig) -> int:
-    """Verify MySQL connectivity and table access using a read-only COUNT query."""
-    table = validate_table_name(mysql_cfg.table)
-    conn = pymysql.connect(
+def _connect_mysql(mysql_cfg: MySQLConfig) -> pymysql.connections.Connection:
+    return pymysql.connect(
         host=mysql_cfg.host,
         port=mysql_cfg.port,
         user=mysql_cfg.user,
@@ -200,6 +159,12 @@ def test_mysql_connection(mysql_cfg: MySQLConfig) -> int:
         charset="utf8mb4",
         cursorclass=pymysql.cursors.DictCursor,
     )
+
+
+def test_mysql_connection(mysql_cfg: MySQLConfig) -> int:
+    """Verify MySQL connectivity and table access using a read-only COUNT query."""
+    table = validate_table_name(mysql_cfg.table)
+    conn = _connect_mysql(mysql_cfg)
     try:
         with conn.cursor() as cur:
             cur.execute(f"SELECT COUNT(*) AS cnt FROM `{table}`")
@@ -214,19 +179,7 @@ def fetch_readings(
 ) -> tuple[list[tuple[str, str]], dict[tuple[str, datetime], int]]:
     """Read all meters and exact boundary readings from MySQL."""
     table = validate_table_name(mysql_cfg.table)
-
-    conn = pymysql.connect(
-        host=mysql_cfg.host,
-        port=mysql_cfg.port,
-        user=mysql_cfg.user,
-        password=mysql_cfg.password,
-        database=mysql_cfg.database,
-        connect_timeout=10,
-        read_timeout=10,
-        charset="utf8mb4",
-        cursorclass=pymysql.cursors.DictCursor,
-    )
-    table = mysql_cfg.table
+    conn = _connect_mysql(mysql_cfg)
     try:
         with conn.cursor() as cur:
             cur.execute(

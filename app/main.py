@@ -465,12 +465,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
   @media (max-width: 640px) { .link-row { grid-template-columns: 1fr; } }
   .field label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; color: #374151; }
   .field .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
-  input[type="time"], input[type="text"], input[type="password"], input[type="number"], select {
+  input[type="time"], input[type="text"], input[type="password"], input[type="number"] {
     width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px;
     font-size: 14px; background: #fff; color: var(--text);
   }
   input[type="time"] { width: auto; min-width: 130px; max-width: 160px; }
-  input:focus, select:focus { outline: 2px solid #bfdbfe; border-color: var(--primary); }
+  input:focus { outline: 2px solid #bfdbfe; border-color: var(--primary); }
 
   .switch-row { display: flex; align-items: center; gap: 10px; height: 38px; }
   .radio-group { display: flex; gap: 16px; align-items: center; height: 38px; font-size: 14px; }
