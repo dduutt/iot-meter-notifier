@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -37,6 +41,19 @@ class SendResult:
 def chunked(items: list[str], size: int) -> Iterator[list[str]]:
     for i in range(0, len(items), size):
         yield items[i : i + size]
+
+
+def _append_webhook_sign(url: str, secret: str) -> str:
+    """Append DingTalk HmacSHA256 timestamp and sign parameters while preserving existing query args."""
+    timestamp = str(int(time.time() * 1000))
+    string_to_sign = f"{timestamp}\n{secret}".encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), string_to_sign, hashlib.sha256).digest()
+    sign = base64.b64encode(digest).decode("utf-8")
+    parsed = urlsplit(url)
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    query["timestamp"] = timestamp
+    query["sign"] = sign
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
 
 
 class DingTalkClient:
@@ -204,6 +221,42 @@ class DingTalkClient:
 
         return SendResult(success_count=success, fail_count=failed, errors=errors)
 
+    def send_webhook_markdown(self, title: str, text: str) -> SendResult:
+        """Send a Markdown message to a DingTalk custom group robot Webhook."""
+        webhook_url = self.cfg.webhook_url.strip()
+        if not webhook_url:
+            raise DingTalkError("请先在后台配置群机器人 Webhook URL")
+
+        target_url = (
+            _append_webhook_sign(webhook_url, self.cfg.webhook_secret)
+            if self.cfg.webhook_secret
+            else webhook_url
+        )
+        try:
+            resp = self._client.post(
+                target_url,
+                json={"msgtype": "markdown", "markdown": {"title": title, "text": text}},
+            )
+        except httpx.HTTPError as exc:
+            return SendResult(success_count=0, fail_count=1, errors=[f"群机器人请求异常: {exc}"])
+
+        try:
+            data = resp.json()
+        except ValueError:
+            return SendResult(
+                success_count=0,
+                fail_count=1,
+                errors=[f"群机器人响应非 JSON ({resp.status_code}): {resp.text}"],
+            )
+
+        if resp.is_error or data.get("errcode") != 0:
+            return SendResult(
+                success_count=0,
+                fail_count=1,
+                errors=[f"群机器人发送失败: {data.get('errmsg') or resp.text} (errcode={data.get('errcode')})"],
+            )
+        return SendResult(success_count=1, fail_count=0)
+
     def _send_notice_batches(self, token: str, user_ids: list[str], title: str, text: str) -> SendResult:
         success = 0
         failed = 0
@@ -244,3 +297,39 @@ class DingTalkClient:
                 success += len(batch)
 
         return SendResult(success_count=success, fail_count=failed, errors=errors)
+
+    def send_webhook_markdown(self, title: str, text: str) -> SendResult:
+        """Send a Markdown message to a DingTalk custom group robot Webhook."""
+        webhook_url = self.cfg.webhook_url.strip()
+        if not webhook_url:
+            raise DingTalkError("请先在后台配置群机器人 Webhook URL")
+
+        target_url = (
+            _append_webhook_sign(webhook_url, self.cfg.webhook_secret)
+            if self.cfg.webhook_secret
+            else webhook_url
+        )
+        try:
+            resp = self._client.post(
+                target_url,
+                json={"msgtype": "markdown", "markdown": {"title": title, "text": text}},
+            )
+        except httpx.HTTPError as exc:
+            return SendResult(success_count=0, fail_count=1, errors=[f"群机器人请求异常: {exc}"])
+
+        try:
+            data = resp.json()
+        except ValueError:
+            return SendResult(
+                success_count=0,
+                fail_count=1,
+                errors=[f"群机器人响应非 JSON ({resp.status_code}): {resp.text}"],
+            )
+
+        if resp.is_error or data.get("errcode") != 0:
+            return SendResult(
+                success_count=0,
+                fail_count=1,
+                errors=[f"群机器人发送失败: {data.get('errmsg') or resp.text} (errcode={data.get('errcode')})"],
+            )
+        return SendResult(success_count=1, fail_count=0)

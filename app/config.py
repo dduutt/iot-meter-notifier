@@ -16,6 +16,8 @@ class DingTalkConfig:
     app_secret: str
     robot_code: str
     agent_id: int
+    webhook_url: str = ""
+    webhook_secret: str = ""
 
 
 @dataclass(frozen=True)

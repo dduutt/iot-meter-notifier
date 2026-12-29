@@ -264,3 +264,83 @@ def test_api_dingtalk_config_mask_update_and_test(tmp_path: Path):
         assert r_test.json()["ok"] is True
         dt.get_token.assert_called_with(force_refresh=True)
     db.close()
+
+
+def test_api_webhook_only_config_and_push_without_recipients(tmp_path: Path, monkeypatch):
+    db = Database(tmp_path / "data" / "app.db")
+    dt = MagicMock()
+    dt.send_webhook_markdown.return_value = SendResult(success_count=1, fail_count=0)
+    monkeypatch.setattr(
+        "app.service.fetch_readings",
+        lambda _cfg, period: (
+            [("DB_1", "一号表")],
+            {("DB_1", period.t1): 100, ("DB_1", period.t2): 150, ("DB_1", period.t3): 190},
+        ),
+    )
+
+    app = create_app(db=db, dingtalk=dt, start_scheduler=False)
+    with TestClient(app) as client:
+        # Invalid webhook URL rejected
+        assert (
+            client.put(
+                "/api/dingtalk",
+                json={"webhook_url": "ftp://invalid"},
+            ).status_code
+            == 400
+        )
+        # Webhook-only config succeeds without app credentials
+        r_wh = client.put(
+            "/api/dingtalk",
+            json={
+                "webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=abc",
+                "webhook_secret": "SEC-12345678",
+            },
+        )
+        assert r_wh.status_code == 200
+        assert r_wh.json()["webhook_secret_masked"] == "****5678"
+        assert "webhook_secret" not in r_wh.json()
+
+        # Blank webhook_secret preserves existing secret
+        r_wh2 = client.put(
+            "/api/dingtalk",
+            json={"webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=def", "webhook_secret": ""},
+        )
+        assert r_wh2.status_code == 200
+        assert db.get_dingtalk_config().webhook_secret == "SEC-12345678"
+
+        # Configure MySQL & switch channel to webhook (no recipients added!)
+        assert (
+            client.put(
+                "/api/mysql",
+                json={
+                    "host": "127.0.0.1",
+                    "port": 3306,
+                    "database": "demo",
+                    "user": "reader",
+                    "password": "pw",
+                    "table": "iot_meter_reading",
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                "/api/settings",
+                json={
+                    "enabled": True,
+                    "cron_expr": "0 9 * * *",
+                    "day_start": "08:30",
+                    "night_start": "20:30",
+                    "channel": "webhook",
+                },
+            ).status_code
+            == 200
+        )
+
+        # Manual push works with zero recipients
+        r_push = client.post("/api/push/test")
+        assert r_push.status_code == 200
+        assert r_push.json()["channel"] == "webhook"
+        assert r_push.json()["success_count"] == 1
+        dt.send_webhook_markdown.assert_called_once()
+    db.close()

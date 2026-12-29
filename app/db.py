@@ -10,7 +10,7 @@ from pathlib import Path
 
 from app.config import TZ
 
-VALID_CHANNELS = ("chat", "notice")
+VALID_CHANNELS = ("chat", "notice", "webhook")
 DEFAULT_RETENTION_DAYS = 90
 DEFAULT_CRON_EXPR = "0 9 * * *"
 DEFAULT_DETAIL_LINK_TEXT = "查看各表详情"
@@ -56,6 +56,8 @@ class DingTalkSettings:
     robot_code: str
     agent_id: int
     updated_at: str
+    webhook_url: str = ""
+    webhook_secret: str = ""
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,8 @@ class Database:
                     app_secret TEXT NOT NULL,
                     robot_code TEXT NOT NULL,
                     agent_id INTEGER NOT NULL,
+                    webhook_url TEXT NOT NULL DEFAULT '',
+                    webhook_secret TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
 
@@ -319,6 +323,8 @@ class Database:
             app_secret=str(row["app_secret"]),
             robot_code=str(row["robot_code"]),
             agent_id=int(row["agent_id"]),
+            webhook_url=str(row["webhook_url"]),
+            webhook_secret=str(row["webhook_secret"]),
             updated_at=str(row["updated_at"]),
         )
 
@@ -329,21 +335,25 @@ class Database:
         app_secret: str,
         robot_code: str,
         agent_id: int,
+        webhook_url: str = "",
+        webhook_secret: str = "",
     ) -> DingTalkSettings:
         updated_at = now_str()
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO dingtalk_config (id, app_key, app_secret, robot_code, agent_id, updated_at)
-                VALUES (1, ?, ?, ?, ?, ?)
+                INSERT INTO dingtalk_config (id, app_key, app_secret, robot_code, agent_id, webhook_url, webhook_secret, updated_at)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     app_key = excluded.app_key,
                     app_secret = excluded.app_secret,
                     robot_code = excluded.robot_code,
                     agent_id = excluded.agent_id,
+                    webhook_url = excluded.webhook_url,
+                    webhook_secret = excluded.webhook_secret,
                     updated_at = excluded.updated_at
                 """,
-                (app_key, app_secret, robot_code, agent_id, updated_at),
+                (app_key, app_secret, robot_code, agent_id, webhook_url, webhook_secret, updated_at),
             )
             self._conn.commit()
         return DingTalkSettings(
@@ -351,6 +361,8 @@ class Database:
             app_secret=app_secret,
             robot_code=robot_code,
             agent_id=agent_id,
+            webhook_url=webhook_url,
+            webhook_secret=webhook_secret,
             updated_at=updated_at,
         )
 

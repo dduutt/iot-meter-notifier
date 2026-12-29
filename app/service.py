@@ -25,8 +25,9 @@ class PushService:
     def run_push(self, trigger_type: str, *, now: datetime | None = None) -> PushLog:
         with self._lock:
             settings = self.db.get_settings()
-            recipients = self.db.list_recipients(only_enabled=True)
-            if not recipients:
+            is_webhook = settings.channel == "webhook"
+            recipients = [] if is_webhook else self.db.list_recipients(only_enabled=True)
+            if not is_webhook and not recipients:
                 logger.warning("Push skipped (%s): no enabled recipients.", trigger_type)
                 return self.db.add_push_log(
                     trigger_type=trigger_type,
@@ -36,6 +37,7 @@ class PushService:
                     error_message="未配置或未启用任何接收人",
                 )
 
+            target_count = 1 if is_webhook else len(recipients)
             mysql_saved = self.db.get_mysql_config()
             if mysql_saved is None:
                 logger.warning("Push skipped (%s): MySQL config missing.", trigger_type)
@@ -43,7 +45,7 @@ class PushService:
                     trigger_type=trigger_type,
                     channel=settings.channel,
                     success_count=0,
-                    fail_count=len(recipients),
+                    fail_count=target_count,
                     error_message="请先在后台配置 MySQL 连接",
                 )
 
@@ -71,20 +73,23 @@ class PushService:
                     trigger_type=trigger_type,
                     channel=settings.channel,
                     success_count=0,
-                    fail_count=len(recipients),
+                    fail_count=target_count,
                     error_message=f"查询电表数据失败: {exc}",
                 )
 
-            user_ids = [r.userid for r in recipients]
             try:
-                result = self.dingtalk.send_markdown(settings.channel, user_ids, title, body)
+                if is_webhook:
+                    result = self.dingtalk.send_webhook_markdown(title, body)
+                else:
+                    user_ids = [r.userid for r in recipients]
+                    result = self.dingtalk.send_markdown(settings.channel, user_ids, title, body)
             except DingTalkError as exc:
                 logger.error("Push failed during DingTalk send (%s): %s", trigger_type, exc)
                 return self.db.add_push_log(
                     trigger_type=trigger_type,
                     channel=settings.channel,
                     success_count=0,
-                    fail_count=len(user_ids),
+                    fail_count=target_count,
                     error_message=str(exc),
                 )
             except Exception as exc:
@@ -93,7 +98,7 @@ class PushService:
                     trigger_type=trigger_type,
                     channel=settings.channel,
                     success_count=0,
-                    fail_count=len(user_ids),
+                    fail_count=target_count,
                     error_message=f"钉钉推送异常: {exc}",
                 )
 

@@ -118,4 +118,72 @@ def test_empty_credentials_raise_clear_error():
     client = DingTalkClient(DingTalkConfig(app_key="", app_secret="", robot_code="", agent_id=0))
     with pytest.raises(DingTalkError, match="App Key"):
         client.get_token()
+    with pytest.raises(DingTalkError, match="Webhook"):
+        client.send_webhook_markdown("标题", "内容")
     client.close()
+
+
+def test_send_webhook_markdown_with_and_without_sign():
+    captured_urls: list[str] = []
+    captured_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        captured_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"errcode": 0, "errmsg": "ok"})
+
+    # Without secret
+    c1 = DingTalkClient(
+        DingTalkConfig(
+            app_key="",
+            app_secret="",
+            robot_code="",
+            agent_id=0,
+            webhook_url="https://oapi.dingtalk.com/robot/send?access_token=abc",
+        ),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    res1 = c1.send_webhook_markdown("日报", "内容")
+    assert res1.success_count == 1
+    assert res1.fail_count == 0
+    assert captured_bodies[0] == {"msgtype": "markdown", "markdown": {"title": "日报", "text": "内容"}}
+    assert "sign=" not in captured_urls[0]
+    assert "access_token=abc" in captured_urls[0]
+
+    # With secret: preserves access_token and appends timestamp + sign
+    c2 = DingTalkClient(
+        DingTalkConfig(
+            app_key="",
+            app_secret="",
+            robot_code="",
+            agent_id=0,
+            webhook_url="https://oapi.dingtalk.com/robot/send?access_token=xyz",
+            webhook_secret="SECtestsecret",
+        ),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    res2 = c2.send_webhook_markdown("日报", "内容")
+    assert res2.success_count == 1
+    assert "access_token=xyz" in captured_urls[1]
+    assert "timestamp=" in captured_urls[1]
+    assert "sign=" in captured_urls[1]
+
+
+def test_send_webhook_markdown_error_response():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"errcode": 310000, "errmsg": "sign not match"})
+
+    client = DingTalkClient(
+        DingTalkConfig(
+            app_key="",
+            app_secret="",
+            robot_code="",
+            agent_id=0,
+            webhook_url="https://oapi.dingtalk.com/robot/send?access_token=abc",
+        ),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    res = client.send_webhook_markdown("日报", "内容")
+    assert res.success_count == 0
+    assert res.fail_count == 1
+    assert "sign not match" in res.error_message

@@ -28,7 +28,7 @@ class SettingsUpdateRequest(BaseModel):
     cron_expr: str = Field(..., examples=["0 9 * * *"])
     day_start: str = Field(..., examples=["08:30"])
     night_start: str = Field(..., examples=["20:30"])
-    channel: Literal["chat", "notice"]
+    channel: Literal["chat", "notice", "webhook"]
     detail_url: str = ""
     detail_link_text: str = "查看各表详情"
 
@@ -47,10 +47,12 @@ class RecipientToggleRequest(BaseModel):
 
 
 class DingTalkConfigUpdateRequest(BaseModel):
-    app_key: str
+    app_key: str = ""
     app_secret: str = ""
-    robot_code: str
-    agent_id: int
+    robot_code: str = ""
+    agent_id: int = 0
+    webhook_url: str = ""
+    webhook_secret: str = ""
 
 
 class MySQLConfigUpdateRequest(BaseModel):
@@ -85,6 +87,8 @@ def create_app(
             app_secret=saved_dt.app_secret,
             robot_code=saved_dt.robot_code,
             agent_id=saved_dt.agent_id,
+            webhook_url=saved_dt.webhook_url,
+            webhook_secret=saved_dt.webhook_secret,
         )
         if saved_dt
         else DingTalkConfig(app_key="", app_secret="", robot_code="", agent_id=0)
@@ -268,6 +272,9 @@ def create_app(
                 "app_secret_masked": "",
                 "robot_code": "",
                 "agent_id": 0,
+                "webhook_url": "",
+                "has_webhook_secret": False,
+                "webhook_secret_masked": "",
                 "updated_at": None,
             }
         return {
@@ -277,6 +284,9 @@ def create_app(
             "app_secret_masked": _mask_secret(saved.app_secret),
             "robot_code": saved.robot_code,
             "agent_id": saved.agent_id,
+            "webhook_url": saved.webhook_url,
+            "has_webhook_secret": bool(saved.webhook_secret),
+            "webhook_secret_masked": _mask_secret(saved.webhook_secret),
             "updated_at": saved.updated_at,
         }
 
@@ -288,24 +298,38 @@ def create_app(
     def update_dingtalk_config_api(body: DingTalkConfigUpdateRequest) -> dict[str, Any]:
         app_key = body.app_key.strip()
         robot_code = body.robot_code.strip()
+        webhook_url = body.webhook_url.strip()
         existing = database.get_dingtalk_config()
         current_secret = existing.app_secret if existing is not None else ""
+        current_webhook_secret = existing.webhook_secret if existing is not None else ""
         app_secret = body.app_secret.strip() or current_secret
+        webhook_secret = body.webhook_secret.strip() or current_webhook_secret
 
-        if not app_key:
-            raise HTTPException(status_code=400, detail="App Key 不能为空")
-        if not app_secret:
-            raise HTTPException(status_code=400, detail="App Secret 不能为空")
-        if not robot_code:
-            raise HTTPException(status_code=400, detail="Robot Code 不能为空")
-        if body.agent_id <= 0:
-            raise HTTPException(status_code=400, detail="Agent ID 必须为正整数")
+        if webhook_url and not (webhook_url.startswith("http://") or webhook_url.startswith("https://")):
+            raise HTTPException(status_code=400, detail="Webhook URL 必须以 http:// 或 https:// 开头")
+        if body.agent_id < 0:
+            raise HTTPException(status_code=400, detail="Agent ID 必须为非负整数")
+
+        has_any_app = bool(app_key or robot_code or body.agent_id > 0)
+        if has_any_app:
+            if not app_key:
+                raise HTTPException(status_code=400, detail="App Key 不能为空")
+            if not app_secret:
+                raise HTTPException(status_code=400, detail="App Secret 不能为空")
+            if not robot_code:
+                raise HTTPException(status_code=400, detail="Robot Code 不能为空")
+            if body.agent_id <= 0:
+                raise HTTPException(status_code=400, detail="Agent ID 必须为正整数")
+        if not has_any_app and not webhook_url:
+            raise HTTPException(status_code=400, detail="请至少填写企业内部应用配置或群机器人 Webhook URL")
 
         database.save_dingtalk_config(
             app_key=app_key,
             app_secret=app_secret,
             robot_code=robot_code,
             agent_id=body.agent_id,
+            webhook_url=webhook_url,
+            webhook_secret=webhook_secret,
         )
         dt_client.update_config(
             DingTalkConfig(
@@ -313,6 +337,8 @@ def create_app(
                 app_secret=app_secret,
                 robot_code=robot_code,
                 agent_id=body.agent_id,
+                webhook_url=webhook_url,
+                webhook_secret=webhook_secret,
             )
         )
         return _current_dingtalk_view()
@@ -569,10 +595,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
       <div id="cron-preview-result" class="hidden" style="font-size: 13px; margin-bottom: 16px; padding: 8px 12px; border-radius: 6px; background: #f9fafb; border: 1px solid var(--border);"></div>
       <div class="field" style="margin-bottom: 16px;">
-        <label>全局发送方式（所有启用接收人共用）</label>
-        <div class="radio-group">
+        <label>全局发送方式</label>
+        <div class="radio-group" style="flex-wrap: wrap;">
           <label><input type="radio" name="channel" value="chat" /> 机器人单聊</label>
           <label><input type="radio" name="channel" value="notice" /> 工作通知</label>
+          <label><input type="radio" name="channel" value="webhook" /> 群机器人（Webhook）</label>
         </div>
       </div>
       <div class="link-row">
@@ -661,13 +688,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </section>
 
   <section id="tab-dingtalk" class="card hidden">
-    <h2>钉钉应用配置</h2>
+    <h2>钉钉配置</h2>
     <div id="dt-source-hint" style="font-size: 13px; color: var(--muted); margin-bottom: 16px;">加载中...</div>
     <form id="dingtalk-form">
-      <div class="form-grid">
+      <div style="font-size: 14px; font-weight: 600; margin-bottom: 10px;">企业内部应用（单聊 / 工作通知）</div>
+      <div class="form-grid" style="margin-bottom: 20px;">
         <div class="field">
           <label for="dt-app-key">App Key</label>
-          <input id="dt-app-key" type="text" required />
+          <input id="dt-app-key" type="text" />
         </div>
         <div class="field">
           <label for="dt-app-secret">App Secret</label>
@@ -676,11 +704,24 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="field">
           <label for="dt-robot-code">Robot Code（机器人单聊）</label>
-          <input id="dt-robot-code" type="text" required />
+          <input id="dt-robot-code" type="text" />
         </div>
         <div class="field">
           <label for="dt-agent-id">Agent ID（工作通知）</label>
-          <input id="dt-agent-id" type="text" inputmode="numeric" required />
+          <input id="dt-agent-id" type="text" inputmode="numeric" />
+        </div>
+      </div>
+      <div style="font-size: 14px; font-weight: 600; margin-bottom: 10px;">群自定义机器人（Webhook，无需接收人）</div>
+      <div class="form-grid">
+        <div class="field" style="grid-column: 1 / -1;">
+          <label for="dt-webhook-url">Webhook URL</label>
+          <input id="dt-webhook-url" type="text" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
+          <div class="hint">仅使用群机器人时，上方企业内部应用参数可留空。</div>
+        </div>
+        <div class="field" style="grid-column: 1 / -1;">
+          <label for="dt-webhook-secret">加签 Secret（可选）</label>
+          <input id="dt-webhook-secret" type="password" autocomplete="new-password" placeholder="留空表示不修改或未启用加签" />
+          <div id="dt-webhook-secret-hint" class="hint"></div>
         </div>
       </div>
       <div class="actions">
@@ -748,7 +789,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
 
   function channelLabel(ch) {
-    return ch === "notice" ? "工作通知" : "机器人单聊";
+    if (ch === "notice") return "工作通知";
+    if (ch === "webhook") return "群机器人";
+    return "机器人单聊";
   }
 
   function renderStatus(data) {
@@ -818,12 +861,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     $("dt-app-secret").value = "";
     $("dt-robot-code").value = data.robot_code || "";
     $("dt-agent-id").value = data.agent_id ? String(data.agent_id) : "";
+    $("dt-webhook-url").value = data.webhook_url || "";
+    $("dt-webhook-secret").value = "";
     $("dt-source-hint").textContent = data.configured
       ? `当前状态：已配置（更新于 ${data.updated_at || "-"}）`
       : "当前状态：尚未配置，请填写以下信息并保存。";
     $("dt-secret-hint").textContent = data.has_app_secret
       ? `已配置密钥（${data.app_secret_masked}），留空表示不修改。`
-      : "尚未配置密钥，请填写 App Secret。";
+      : "尚未配置密钥（仅用群机器人可留空）。";
+    $("dt-webhook-secret-hint").textContent = data.has_webhook_secret
+      ? `已配置加签密钥（${data.webhook_secret_masked}），留空表示不修改。`
+      : "若群机器人安全设置开启了「加签」，请填写 Secret。";
   }
 
   async function loadLogs() {
@@ -1067,8 +1115,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   $("dingtalk-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const agentId = Number($("dt-agent-id").value.trim());
-    if (!Number.isInteger(agentId) || agentId <= 0) {
+    const rawAgentId = $("dt-agent-id").value.trim();
+    const agentId = rawAgentId ? Number(rawAgentId) : 0;
+    if (rawAgentId && (!Number.isInteger(agentId) || agentId <= 0)) {
       showToast("Agent ID 必须为正整数", "err");
       return;
     }
@@ -1082,6 +1131,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
           app_secret: $("dt-app-secret").value.trim(),
           robot_code: $("dt-robot-code").value.trim(),
           agent_id: agentId,
+          webhook_url: $("dt-webhook-url").value.trim(),
+          webhook_secret: $("dt-webhook-secret").value.trim(),
         }),
       });
       showToast("钉钉配置已保存并清空旧 Token 缓存", "ok");
