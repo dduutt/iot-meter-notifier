@@ -17,6 +17,6 @@ COPY app ./app
 
 RUN mkdir -p /app/data
 
-EXPOSE 8000
+EXPOSE 15081
 
-CMD ["uv", "run", "--no-dev", "uvicorn", "app.main:get_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["uv", "run", "--no-dev", "uvicorn", "app.main:get_app", "--factory", "--host", "0.0.0.0", "--port", "15081", "--workers", "1"]

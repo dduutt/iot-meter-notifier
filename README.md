@@ -80,10 +80,10 @@ docker-compose.yml
 ```bash
 uv sync
 uv run pytest -v
-uv run uvicorn app.main:get_app --factory --host 127.0.0.1 --port 8000 --workers 1
+uv run uvicorn app.main:get_app --factory --host 0.0.0.0 --port 15081 --workers 1
 ```
 
-启动后访问 `http://127.0.0.1:8000`，在 **「MySQL 配置」** 和 **「钉钉配置」** 中填写参数并点击测试按钮验证即可；健康检查地址为 `http://127.0.0.1:8000/healthz`。
+启动后访问 `http://127.0.0.1:15081`（或服务器 IP `:15081`），在 **「MySQL 配置」** 和 **「钉钉配置」** 中填写参数并点击测试按钮验证即可；健康检查地址为 `http://127.0.0.1:15081/healthz`。
 
 ## Linux + Docker 部署
 

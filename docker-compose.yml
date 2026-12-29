@@ -7,11 +7,11 @@ services:
       - TZ=Asia/Shanghai
       - APP_DATA_DIR=/app/data
     ports:
-      - "8000:8000"
+      - "15081:15081"
     volumes:
       - ./data:/app/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:15081/healthz', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3
